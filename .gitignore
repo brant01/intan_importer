@@ -4,3 +4,6 @@
 /tests/
 *.rhs
 .DS_Store
+
+CLAUDE.md
+.env

@@ -57,6 +57,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Incomplete Recordings
+
+Acquisition that is killed rather than stopped cleanly leaves a file ending partway through
+a data block. The trailing fragment is unusable, but every complete block before it is valid,
+so by default it is discarded and the rest of the recording is returned, with a warning on
+stderr naming the dropped bytes and samples. Use `load_with_options` to reject such files
+instead:
+
+```rust
+use intan_importer::{load_with_options, LoadOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let strict = LoadOptions { allow_truncated: false, ..Default::default() };
+    let recording = load_with_options("path/to/recording.rhs", strict)?;
+
+    println!("Duration: {:.2} seconds", recording.duration());
+    Ok(())
+}
+```
+
 ### Loading Split Recording Sessions
 
 When recording long sessions, Intan software can split data into multiple files. This library can automatically combine them:

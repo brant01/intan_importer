@@ -6,7 +6,7 @@ use std::io;
 /// Version information for the RHS file.
 ///
 /// Contains major and minor version numbers for the file format.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Version {
     /// Major version number
     pub major: i32,
@@ -18,7 +18,7 @@ pub struct Version {
 ///
 /// Intan recording software allows up to three notes to be stored with each recording.
 /// These are typically used to document experimental conditions or other metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Notes {
     /// First note text
     pub note1: String,
@@ -33,7 +33,7 @@ pub struct Notes {
 /// Contains various sampling rates and filter settings for the recording.
 /// Includes both the originally requested values ("desired_*") and the actual
 /// values that were achieved by the hardware ("actual_*").
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrequencyParameters {
     /// Sample rate for amplifier channels (Hz)
     pub amplifier_sample_rate: f32,
@@ -71,7 +71,7 @@ pub struct FrequencyParameters {
 ///
 /// Contains settings related to electrical stimulation, which is a feature
 /// of some Intan recording systems.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StimParameters {
     /// Stimulation current step size (μA)
     pub stim_step_size: f32,
@@ -93,7 +93,7 @@ pub struct StimParameters {
 ///
 /// Contains naming, ordering, and hardware configuration for a single recording channel.
 /// This includes amplifier channels, ADC channels, digital inputs, etc.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChannelInfo {
     /// Name of the port (e.g., "Port A")
     pub port_name: String,
@@ -122,7 +122,7 @@ pub struct ChannelInfo {
 /// Spike trigger configuration.
 ///
 /// Contains settings for spike detection triggers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpikeTrigger {
     /// Voltage trigger mode
     /// - 0: Trigger on digital input
@@ -143,7 +143,7 @@ pub struct SpikeTrigger {
 /// Contains all metadata and configuration information from the recording file.
 /// This includes version information, sampling rates, filter settings, channel
 /// configurations, and more.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RhsHeader {
     /// File format version
     pub version: Version,
@@ -366,6 +366,39 @@ impl RhsFile {
     }
 }
 
+/// Options controlling how RHS files are loaded.
+///
+/// Construct with [`LoadOptions::default`] and override individual fields:
+///
+/// ```
+/// use intan_importer::LoadOptions;
+///
+/// // Refuse to load a file whose final data block is incomplete
+/// let opts = LoadOptions { allow_truncated: false, ..Default::default() };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Recover files that end partway through a data block.
+    ///
+    /// Acquisition killed mid-block (rather than stopped cleanly) leaves a trailing
+    /// fragment shorter than one full data block. The fragment itself is unusable, but
+    /// every complete block before it is valid.
+    ///
+    /// When `true` (the default), the fragment is discarded, a warning naming the
+    /// dropped byte and sample counts is written to stderr, and the complete blocks are
+    /// returned. When `false`, such a file is rejected with
+    /// [`IntanError::FileSizeError`].
+    pub allow_truncated: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            allow_truncated: true,
+        }
+    }
+}
+
 /// Custom error types for the Intan importer.
 ///
 /// Represents various error conditions that may occur during file reading
@@ -376,8 +409,18 @@ pub enum IntanError {
     UnrecognizedFileFormat,
     /// An invalid channel type was encountered
     InvalidChannelType,
-    /// The file size doesn't match what was expected based on data block size
-    FileSizeError,
+    /// The data section is not a whole number of data blocks.
+    ///
+    /// Only returned when [`LoadOptions::allow_truncated`] is `false`; otherwise the
+    /// trailing partial block is discarded with a warning.
+    FileSizeError {
+        /// Bytes in the data section (file size minus header size)
+        bytes_remaining: u64,
+        /// Size of one complete data block, in bytes
+        bytes_per_block: u64,
+        /// Bytes in the trailing partial block (`bytes_remaining % bytes_per_block`)
+        leftover_bytes: u64,
+    },
     /// Error reading a string from the file
     StringReadError,
     /// A requested channel was not found
@@ -393,7 +436,21 @@ impl fmt::Display for IntanError {
         match self {
             IntanError::UnrecognizedFileFormat => write!(f, "Unrecognized file format"),
             IntanError::InvalidChannelType => write!(f, "Invalid channel type"),
-            IntanError::FileSizeError => write!(f, "File size error"),
+            IntanError::FileSizeError {
+                bytes_remaining,
+                bytes_per_block,
+                leftover_bytes,
+            } => write!(
+                f,
+                "File size error: data section is {} bytes, which is not a whole number of \
+                 {}-byte data blocks ({} complete blocks plus a {}-byte partial block). The \
+                 recording most likely ended mid-block; load with LoadOptions \
+                 {{ allow_truncated: true }} to discard the partial block and keep the rest.",
+                bytes_remaining,
+                bytes_per_block,
+                bytes_remaining / bytes_per_block,
+                leftover_bytes
+            ),
             IntanError::StringReadError => write!(f, "Error reading string from file"),
             IntanError::ChannelNotFound => write!(f, "Channel not found"),
             IntanError::IoError(e) => write!(f, "IO error: {}", e),

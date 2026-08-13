@@ -29,6 +29,7 @@ const ADC_DAC_OFFSET: f64 = 32768.0;
 /// # Arguments
 ///
 /// * `file_path` - Path to the RHS file to load
+/// * `options` - Controls how files with an incomplete trailing data block are handled
 ///
 /// # Returns
 ///
@@ -38,7 +39,10 @@ const ADC_DAC_OFFSET: f64 = 32768.0;
 ///
 /// This function uses buffered I/O for improved reading performance. The parsing
 /// process will report progress for large files.
-pub fn load_file<P: AsRef<Path>>(file_path: P) -> Result<RhsFile, Box<dyn std::error::Error>> {
+pub fn load_file_with_options<P: AsRef<Path>>(
+    file_path: P,
+    options: LoadOptions,
+) -> Result<RhsFile, Box<dyn std::error::Error>> {
     // Start timing
     let tic = Instant::now();
 
@@ -51,13 +55,15 @@ pub fn load_file<P: AsRef<Path>>(file_path: P) -> Result<RhsFile, Box<dyn std::e
     let header = read_header(&mut reader)?;
 
     // Calculate how much data is present
-    let (data_present, num_blocks, num_samples) =
-        calculate_data_size(&header, file_size, &mut reader)?;
+    let (data_present, num_blocks, num_samples, leftover_bytes) =
+        calculate_data_size(&header, file_size, &mut reader, options, file_path.as_ref())?;
 
     // Read data if present
     let data = if data_present {
         let data = read_all_data_blocks(&header, num_samples, num_blocks, &mut reader)?;
-        check_end_of_file(file_size, &mut reader)?;
+
+        // A discarded partial block is the one case where trailing bytes are expected
+        check_end_of_file(file_size, leftover_bytes, &mut reader)?;
 
         // Apply processing to the data
         let data = process_data(&header, data)?;
@@ -537,39 +543,111 @@ fn read_qstring<R: Read + Seek>(reader: &mut R) -> Result<String, IntanError> {
 /// * `header` - The parsed header information
 /// * `file_size` - The total size of the file in bytes
 /// * `reader` - The file reader, positioned after the header
+/// * `options` - Controls whether an incomplete trailing block is tolerated
+/// * `file_path` - Path of the file being read, used only for warning messages
 ///
 /// # Returns
 ///
 /// Tuple containing:
-/// * `data_present` - Boolean indicating if any data blocks are present
-/// * `num_blocks` - Number of data blocks in the file
-/// * `num_samples` - Total number of samples in the file
+/// * `data_present` - Boolean indicating if any complete data blocks are present
+/// * `num_blocks` - Number of complete data blocks in the file
+/// * `num_samples` - Total number of samples in the complete blocks
+/// * `leftover_bytes` - Size of the discarded trailing partial block, 0 if none
 fn calculate_data_size<R: Read + Seek>(
     header: &RhsHeader,
     file_size: u64,
     reader: &mut R,
-) -> Result<(bool, u64, u64), Box<dyn std::error::Error>> {
-    let bytes_per_block = get_bytes_per_data_block(header)?;
+    options: LoadOptions,
+    file_path: &Path,
+) -> Result<(bool, u64, u64, u64), Box<dyn std::error::Error>> {
+    let bytes_per_block = get_bytes_per_data_block(header)? as u64;
 
-    // Calculate how many bytes remain in the file after the header
+    // Calculate how many bytes remain in the file after the header. A file truncated
+    // inside the header would put the reader past EOF, so subtract without underflow.
     let current_position = reader.stream_position()?;
-    let bytes_remaining = file_size - current_position;
+    let bytes_remaining = file_size.saturating_sub(current_position);
 
-    let data_present = bytes_remaining > 0;
+    // Calculate how many complete data blocks are present
+    let num_blocks = bytes_remaining / bytes_per_block;
+    let leftover_bytes = bytes_remaining % bytes_per_block;
 
-    // If the file size is somehow different than expected, raise an error
-    if bytes_remaining % bytes_per_block as u64 != 0 {
-        return Err(Box::new(IntanError::FileSizeError));
+    // The file ends partway through a data block. The fragment is unusable either way;
+    // the only question is whether we reject the file or keep the complete blocks.
+    if leftover_bytes != 0 {
+        if !options.allow_truncated {
+            return Err(Box::new(IntanError::FileSizeError {
+                bytes_remaining,
+                bytes_per_block,
+                leftover_bytes,
+            }));
+        }
+
+        let dropped_samples = leftover_bytes * header.num_samples_per_data_block as u64
+            / bytes_per_block;
+        eprintln!(
+            "Warning: {} ends mid-block. Discarding a trailing partial block of {} bytes \
+             (~{} of {} samples, ~{:.3} seconds); keeping {} complete blocks. This usually \
+             means acquisition was killed rather than stopped cleanly.",
+            file_path.display(),
+            leftover_bytes,
+            dropped_samples,
+            header.num_samples_per_data_block,
+            dropped_samples as f32 / header.sample_rate,
+            num_blocks
+        );
     }
 
-    // Calculate how many data blocks are present
-    let num_blocks = bytes_remaining / bytes_per_block as u64;
+    // Only complete blocks are readable, so a lone fragment counts as no data
+    let data_present = num_blocks > 0;
 
     let num_samples = num_blocks * header.num_samples_per_data_block as u64;
 
+    // The block size is derived from the header, so a header misparse yields a wrong
+    // bytes_per_block and silently garbled data. Verify alignment against the timestamps.
+    if num_blocks >= 2 {
+        verify_block_alignment(reader, bytes_per_block, header.num_samples_per_data_block)?;
+    }
+
     print_record_time_summary(num_samples, header.sample_rate, data_present);
 
-    Ok((data_present, num_blocks, num_samples))
+    Ok((data_present, num_blocks, num_samples, leftover_bytes))
+}
+
+/// Verifies that the computed data block size agrees with the file's timestamps.
+///
+/// Each data block begins with its timestamps, so the first timestamp of block N+1 must be
+/// exactly `samples_per_block` greater than the first timestamp of block N. If it isn't,
+/// `bytes_per_block` is wrong and every subsequent field is being read at the wrong offset.
+///
+/// This only warns: a genuine gap in the recording (a paused acquisition) produces the same
+/// signature, and rejecting those files outright would be worse than reading them.
+///
+/// The reader is restored to its original position before returning.
+fn verify_block_alignment<R: Read + Seek>(
+    reader: &mut R,
+    bytes_per_block: u64,
+    samples_per_block: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let data_start = reader.stream_position()?;
+
+    let first = reader.read_i32::<LittleEndian>()?;
+    reader.seek(SeekFrom::Start(data_start + bytes_per_block))?;
+    let second = reader.read_i32::<LittleEndian>()?;
+
+    reader.seek(SeekFrom::Start(data_start))?;
+
+    let expected = samples_per_block;
+    let actual = second.wrapping_sub(first);
+    if actual != expected {
+        eprintln!(
+            "Warning: block alignment check failed. Timestamps advance by {} between the \
+             first two data blocks, expected {}. Either the recording has a gap here, or the \
+             computed block size of {} bytes is wrong and the data will be misread.",
+            actual, expected, bytes_per_block
+        );
+    }
+
+    Ok(())
 }
 
 // Helper function to print record time summary
@@ -1000,13 +1078,24 @@ fn read_digital_signal_type<R: Read>(
 /// Helper function to check end of file
 ///
 /// Verifies that we've reached the end of the file after reading all data.
-/// If there are bytes remaining, there's a problem with our understanding of the file format.
-fn check_end_of_file<R: Read + Seek>(filesize: u64, reader: &mut R) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// `expected_leftover` is the size of a trailing partial block that was deliberately
+/// discarded by `calculate_data_size`, and is 0 for a cleanly terminated file. Any bytes
+/// beyond that mean there's a problem with our understanding of the file format.
+fn check_end_of_file<R: Read + Seek>(
+    filesize: u64,
+    expected_leftover: u64,
+    reader: &mut R,
+) -> Result<(), Box<dyn std::error::Error>> {
     let current_position = reader.stream_position()?;
-    let bytes_remaining = filesize - current_position;
+    let bytes_remaining = filesize.saturating_sub(current_position);
 
-    if bytes_remaining != 0 {
-        return Err(Box::new(IntanError::FileSizeError));
+    if bytes_remaining != expected_leftover {
+        return Err(Box::new(IntanError::Other(format!(
+            "Read all data blocks but {} bytes remain in the file (expected {}). This \
+             indicates a bug in the reader, not a damaged file.",
+            bytes_remaining, expected_leftover
+        ))));
     }
 
     Ok(())
@@ -1334,27 +1423,30 @@ fn notch_filter(signal_in: &[f64], f_sample: f32, f_notch: f32, bandwidth: i32) 
 // Add these functions to the end of reader.rs
 
 /// Loads and combines multiple RHS files into a single dataset
-pub fn load_and_combine_files(file_paths: &[std::path::PathBuf]) -> Result<RhsFile, Box<dyn std::error::Error>> {
-    
+pub fn load_and_combine_files_with_options(
+    file_paths: &[std::path::PathBuf],
+    options: LoadOptions,
+) -> Result<RhsFile, Box<dyn std::error::Error>> {
+
     if file_paths.is_empty() {
         return Err(Box::new(IntanError::Other("No files to load".to_string())));
     }
-    
+
     // Load the first file
     println!("\nLoading file 1/{}: {}", file_paths.len(), file_paths[0].display());
-    let mut combined_file = load_file(&file_paths[0])?;
-    
+    let mut combined_file = load_file_with_options(&file_paths[0], options)?;
+
     if file_paths.len() == 1 {
         return Ok(combined_file);
     }
-    
+
     // Track source files
     combined_file.source_files = Some(vec![file_paths[0].to_string_lossy().to_string()]);
-    
+
     // Load and combine remaining files
     for (i, file_path) in file_paths[1..].iter().enumerate() {
         println!("\nLoading file {}/{}: {}", i + 2, file_paths.len(), file_path.display());
-        let next_file = load_file(file_path)?;
+        let next_file = load_file_with_options(file_path, options)?;
 
         
         // Verify headers are compatible
@@ -1492,4 +1584,161 @@ fn combine_data(combined: &mut RhsFile, next: RhsFile) -> Result<(), Box<dyn std
     }
     
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Header matching the 16-amplifier / 1-ADC RHS v3.3 recordings that exposed the
+    /// truncated-file bug: 8960 bytes per block, DC amplifier data not saved.
+    fn test_header() -> RhsHeader {
+        RhsHeader {
+            sample_rate: 30000.0,
+            num_samples_per_data_block: SAMPLES_PER_DATA_BLOCK as i32,
+            dc_amplifier_data_saved: false,
+            amplifier_channels: vec![ChannelInfo::default(); 16],
+            board_adc_channels: vec![ChannelInfo::default(); 1],
+            ..Default::default()
+        }
+    }
+
+    /// Builds a reader over `num_blocks` whole blocks plus `leftover` trailing bytes,
+    /// with the per-block timestamps filled in so alignment checks pass.
+    fn data_section(header: &RhsHeader, num_blocks: u64, leftover: u64) -> (Cursor<Vec<u8>>, u64) {
+        let bytes_per_block = get_bytes_per_data_block(header).unwrap() as u64;
+        let mut buf = vec![0u8; (num_blocks * bytes_per_block + leftover) as usize];
+
+        for block in 0..num_blocks {
+            let base = (block * bytes_per_block) as usize;
+            let first_ts = block as i32 * SAMPLES_PER_DATA_BLOCK as i32;
+            for sample in 0..SAMPLES_PER_DATA_BLOCK {
+                let ts = first_ts + sample as i32;
+                buf[base + sample * 4..base + sample * 4 + 4].copy_from_slice(&ts.to_le_bytes());
+            }
+        }
+
+        let file_size = buf.len() as u64;
+        (Cursor::new(buf), file_size)
+    }
+
+    #[test]
+    fn test_bytes_per_data_block_16ch_no_dc_is_8960() {
+        assert_eq!(get_bytes_per_data_block(&test_header()).unwrap(), 8960);
+    }
+
+    #[test]
+    fn test_whole_blocks_load_with_no_leftover() {
+        let header = test_header();
+        let (mut reader, file_size) = data_section(&header, 10, 0);
+
+        let (data_present, num_blocks, num_samples, leftover) = calculate_data_size(
+            &header,
+            file_size,
+            &mut reader,
+            LoadOptions::default(),
+            Path::new("clean.rhs"),
+        )
+        .unwrap();
+
+        assert!(data_present);
+        assert_eq!(num_blocks, 10);
+        assert_eq!(num_samples, 10 * 128);
+        assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn test_partial_final_block_truncates_when_allowed() {
+        let header = test_header();
+        // 6144 is the real fragment size from 20240415_Test_A_240415_133629.rhs
+        let (mut reader, file_size) = data_section(&header, 2808, 6144);
+
+        let (data_present, num_blocks, num_samples, leftover) = calculate_data_size(
+            &header,
+            file_size,
+            &mut reader,
+            LoadOptions::default(),
+            Path::new("truncated.rhs"),
+        )
+        .unwrap();
+
+        assert!(data_present);
+        assert_eq!(num_blocks, 2808);
+        assert_eq!(num_samples, 2808 * 128);
+        assert_eq!(leftover, 6144);
+    }
+
+    #[test]
+    fn test_partial_final_block_errors_when_disallowed() {
+        let header = test_header();
+        let (mut reader, file_size) = data_section(&header, 2808, 6144);
+
+        let err = calculate_data_size(
+            &header,
+            file_size,
+            &mut reader,
+            LoadOptions { allow_truncated: false },
+            Path::new("truncated.rhs"),
+        )
+        .unwrap_err();
+
+        match err.downcast_ref::<IntanError>() {
+            Some(IntanError::FileSizeError { bytes_remaining, bytes_per_block, leftover_bytes }) => {
+                assert_eq!(*bytes_remaining, 2808 * 8960 + 6144);
+                assert_eq!(*bytes_per_block, 8960);
+                assert_eq!(*leftover_bytes, 6144);
+            }
+            other => panic!("expected FileSizeError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_fragment_shorter_than_one_block_reports_no_data() {
+        let header = test_header();
+        let (mut reader, file_size) = data_section(&header, 0, 6144);
+
+        let (data_present, num_blocks, num_samples, leftover) = calculate_data_size(
+            &header,
+            file_size,
+            &mut reader,
+            LoadOptions::default(),
+            Path::new("fragment.rhs"),
+        )
+        .unwrap();
+
+        assert!(!data_present, "a lone fragment contains no readable blocks");
+        assert_eq!(num_blocks, 0);
+        assert_eq!(num_samples, 0);
+        assert_eq!(leftover, 6144);
+    }
+
+    #[test]
+    fn test_reader_position_past_eof_does_not_underflow() {
+        let header = test_header();
+        let (mut reader, _) = data_section(&header, 1, 0);
+        reader.seek(SeekFrom::Start(100)).unwrap();
+
+        // file_size smaller than the reader position: must not panic on subtraction
+        let (data_present, num_blocks, _, leftover) = calculate_data_size(
+            &header,
+            50,
+            &mut reader,
+            LoadOptions::default(),
+            Path::new("short.rhs"),
+        )
+        .unwrap();
+
+        assert!(!data_present);
+        assert_eq!(num_blocks, 0);
+        assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn test_check_end_of_file_accepts_expected_leftover() {
+        let mut reader = Cursor::new(vec![0u8; 1000]);
+        reader.seek(SeekFrom::Start(900)).unwrap();
+
+        assert!(check_end_of_file(1000, 100, &mut reader).is_ok());
+        assert!(check_end_of_file(1000, 0, &mut reader).is_err());
+    }
 }

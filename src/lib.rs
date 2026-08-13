@@ -70,6 +70,14 @@ The crate organizes Intan data into a hierarchy of structs:
 
 The library provides descriptive errors for various failure scenarios (file format errors,
 I/O failures, etc.) through the `IntanError` type.
+
+## Incomplete Recordings
+
+Acquisition that is killed rather than stopped cleanly leaves a file ending partway through
+a data block. By default the trailing fragment is discarded with a warning on stderr and the
+complete blocks are returned, since the fragment is unusable but everything before it is
+valid. Use [`load_with_options`] with `LoadOptions { allow_truncated: false }` to reject
+such files instead.
 */
 
 mod reader;
@@ -134,14 +142,38 @@ pub use types::*;
 /// When loading multiple files, the entire combined dataset is loaded into memory.
 /// Be aware of memory usage when dealing with lengthy recording sessions.
 pub fn load<P: AsRef<Path>>(path: P) -> Result<RhsFile, Box<dyn Error>> {
+    load_with_options(path, LoadOptions::default())
+}
+
+/// Loads RHS data from a file or directory using explicit [`LoadOptions`].
+///
+/// Behaves exactly like [`load`], but lets the caller control how files with an
+/// incomplete trailing data block are handled.
+///
+/// # Examples
+///
+/// ```no_run
+/// use intan_importer::{load_with_options, LoadOptions};
+///
+/// // Reject any file that ends partway through a data block
+/// let strict = LoadOptions { allow_truncated: false, ..Default::default() };
+/// match load_with_options("recording.rhs", strict) {
+///     Ok(rhs_file) => println!("Loaded {} seconds of data", rhs_file.duration()),
+///     Err(e) => println!("Error: {}", e),
+/// }
+/// ```
+pub fn load_with_options<P: AsRef<Path>>(
+    path: P,
+    options: LoadOptions,
+) -> Result<RhsFile, Box<dyn Error>> {
     let path = path.as_ref();
-    
+
     if path.is_file() {
         // Load single file
-        reader::load_file(path)
+        reader::load_file_with_options(path, options)
     } else if path.is_dir() {
         // Load and combine all RHS files in directory
-        load_directory(path)
+        load_directory(path, options)
     } else {
         Err(Box::new(IntanError::Other(format!(
             "Path '{}' is neither a file nor a directory",
@@ -151,7 +183,7 @@ pub fn load<P: AsRef<Path>>(path: P) -> Result<RhsFile, Box<dyn Error>> {
 }
 
 /// Loads and combines all RHS files from a directory
-fn load_directory<P: AsRef<Path>>(dir_path: P) -> Result<RhsFile, Box<dyn Error>> {
+fn load_directory<P: AsRef<Path>>(dir_path: P, options: LoadOptions) -> Result<RhsFile, Box<dyn Error>> {
     let dir_path = dir_path.as_ref();
     
     // Find all .rhs files in the directory
@@ -181,5 +213,5 @@ fn load_directory<P: AsRef<Path>>(dir_path: P) -> Result<RhsFile, Box<dyn Error>
     }
     
     // Load and combine the files
-    reader::load_and_combine_files(&rhs_files)
+    reader::load_and_combine_files_with_options(&rhs_files, options)
 }
