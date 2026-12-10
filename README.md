@@ -8,12 +8,12 @@ A high-performance Rust library for reading Intan Technologies RHS data files, c
 
 ## Key Features
 
-- 🚀 **Fast**: 5-10x faster than the official Python implementation
+- 🚀 **Fast**: Buffered binary parsing straight into `ndarray` arrays
 - 📁 **Flexible Loading**: Load single files or automatically combine split recording sessions
 - 🧠 **Neuroscience-Ready**: Automatic scaling to physical units (μV, V, μA)
 - 🔧 **Signal Processing**: Built-in notch filtering for line noise removal
-- 💾 **Memory Efficient**: Streaming architecture for processing large files
-- 🐍 **Python Bindings**: Available via `pip install intan-importer` (coming soon)
+- 🩹 **Robust**: Recovers recordings that end partway through a data block
+- 🤫 **Quiet by Default**: No stdout output unless you ask for progress
 
 ## Installation
 
@@ -21,7 +21,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-intan_importer = "0.2.4"
+intan_importer = "0.4"
 ```
 
 ## Quick Start
@@ -30,6 +30,7 @@ intan_importer = "0.2.4"
 
 ```rust
 use intan_importer::load;
+use ndarray::s;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load a single RHS file
@@ -76,6 +77,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Progress Output
+
+Loading prints nothing to stdout by default, so the library stays quiet inside other
+programs. To see a header summary and progress while loading, turn on `verbose`:
+
+```rust
+use intan_importer::{load_with_options, LoadOptions};
+
+let options = LoadOptions { verbose: true, ..Default::default() };
+let recording = load_with_options("path/to/recording.rhs", options)?;
+```
+
+Warnings about discarded or irregular data (a truncated final block, gaps in timestamps)
+are always written to stderr.
 
 ### Loading Split Recording Sessions
 
@@ -124,7 +140,7 @@ RhsFile {
         // ... and more
     },
     data: Option<RhsData> {
-        // Time vector (in seconds)
+        // Sample numbers (divide by sample_rate for seconds)
         timestamps: Array1<i32>,
         
         // Neural data (in microvolts)
@@ -180,6 +196,7 @@ fn analyze_channels(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 use intan_importer::load;
+use ndarray::s;
 
 fn analyze_stim_events(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let recording = load(path)?;
@@ -248,7 +265,8 @@ The library automatically applies several processing steps:
    - Only applied to data recorded with RHS software < v3.0
    - Software v3.0+ already saves filtered data
 
-3. **Timestamp Alignment**: When combining multiple files, timestamps are adjusted to be continuous
+3. **Timestamp Checks**: Gaps in timestamps are reported on stderr; when combining files,
+   each file's header is checked for compatibility before its data is appended
 
 ## Contributing
 
@@ -257,7 +275,7 @@ Contributions are welcome! Areas of particular interest:
 - Support for RHD file format
 - Additional signal processing utilities
 - Performance optimizations
-- Python bindings improvements
+- Python bindings
 
 ## License
 
@@ -271,7 +289,7 @@ If you use this library in your research, please cite:
 @software{intan_importer,
   author = {Brant, Jason},
   title = {Intan Importer: A Rust library for reading Intan RHS files},
-  url = {https://github.com/jasonbrant/intan_importer},
+  url = {https://github.com/brant01/intan_importer},
   year = {2024}
 }
 ```

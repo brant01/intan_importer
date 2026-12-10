@@ -15,8 +15,8 @@ This library provides tools to read and process these files, making the data acc
 - **Single File or Directory Loading**: Load individual RHS files or automatically combine multiple files from a directory
 - **Comprehensive Parsing**: Read and parse Intan RHS files with full support for all sections
 - **Strong Typing**: All data structures are strongly typed with appropriate Rust types
-- **Automatic Processing**: 
-  - Signal scaling to meaningful units (μV, V)
+- **Automatic Processing**:
+  - Signal scaling to physical units (μV, V, μA)
   - Notch filter application for line noise removal
   - Timestamp alignment and verification
 - **Efficient Implementation**:
@@ -40,7 +40,7 @@ match result {
         // Access header information
         println!("Sample rate: {} Hz", rhs_file.header.sample_rate);
         println!("Number of channels: {}", rhs_file.header.amplifier_channels.len());
-        
+
         // Access recording data if present
         if rhs_file.data_present {
             if let Some(data) = &rhs_file.data {
@@ -78,14 +78,20 @@ a data block. By default the trailing fragment is discarded with a warning on st
 complete blocks are returned, since the fragment is unusable but everything before it is
 valid. Use [`load_with_options`] with `LoadOptions { allow_truncated: false }` to reject
 such files instead.
+
+## Output
+
+Loading is silent on stdout by default. Set `LoadOptions { verbose: true, .. }` to print a
+header summary and progress. Warnings about discarded or irregular data are always written
+to stderr.
 */
 
 mod reader;
 pub mod types;
 
 use std::error::Error;
-use std::path::Path;
 use std::fs;
+use std::path::Path;
 
 // Re-export types
 pub use types::*;
@@ -183,35 +189,42 @@ pub fn load_with_options<P: AsRef<Path>>(
 }
 
 /// Loads and combines all RHS files from a directory
-fn load_directory<P: AsRef<Path>>(dir_path: P, options: LoadOptions) -> Result<RhsFile, Box<dyn Error>> {
+fn load_directory<P: AsRef<Path>>(
+    dir_path: P,
+    options: LoadOptions,
+) -> Result<RhsFile, Box<dyn Error>> {
     let dir_path = dir_path.as_ref();
-    
+
     // Find all .rhs files in the directory
     let mut rhs_files: Vec<_> = fs::read_dir(dir_path)?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry.path().extension()
+            entry
+                .path()
+                .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case("rhs"))
                 .unwrap_or(false)
         })
         .map(|entry| entry.path())
         .collect();
-    
+
     if rhs_files.is_empty() {
         return Err(Box::new(IntanError::Other(
-            "No RHS files found in directory".to_string()
+            "No RHS files found in directory".to_string(),
         )));
     }
-    
+
     // Sort files by name to ensure consistent ordering
     rhs_files.sort();
-    
-    println!("Found {} RHS files to combine:", rhs_files.len());
-    for file in &rhs_files {
-        println!("  - {}", file.display());
+
+    if options.verbose {
+        println!("Found {} RHS files to combine:", rhs_files.len());
+        for file in &rhs_files {
+            println!("  - {}", file.display());
+        }
     }
-    
+
     // Load and combine the files
     reader::load_and_combine_files_with_options(&rhs_files, options)
 }

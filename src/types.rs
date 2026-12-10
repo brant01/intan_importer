@@ -281,8 +281,6 @@ pub struct RhsData {
     pub board_dig_out_data: Option<Array2<i32>>,
 }
 
-// Add this field to the RhsFile struct in types.rs (around line 279)
-
 /// Complete representation of an RHS file, including header and data.
 ///
 /// This is the top-level struct returned by the `load` function. It contains
@@ -375,6 +373,9 @@ impl RhsFile {
 ///
 /// // Refuse to load a file whose final data block is incomplete
 /// let opts = LoadOptions { allow_truncated: false, ..Default::default() };
+///
+/// // Print progress while loading
+/// let opts = LoadOptions { verbose: true, ..Default::default() };
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadOptions {
@@ -389,12 +390,19 @@ pub struct LoadOptions {
     /// returned. When `false`, such a file is rejected with
     /// [`IntanError::FileSizeError`].
     pub allow_truncated: bool,
+
+    /// Print loading progress and a header summary to stdout.
+    ///
+    /// Off by default so the library stays quiet when used as a dependency. Warnings
+    /// about discarded or irregular data are written to stderr regardless.
+    pub verbose: bool,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             allow_truncated: true,
+            verbose: false,
         }
     }
 }

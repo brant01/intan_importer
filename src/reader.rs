@@ -1,5 +1,5 @@
 use byteorder::{LittleEndian, ReadBytesExt};
-use ndarray::{Array1, Array2, s};
+use ndarray::{s, Array1, Array2};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -38,13 +38,14 @@ const AMPS_PER_MICROAMP: f64 = 1.0e-6; // header stim_step_size is in amps
 ///
 /// # Performance
 ///
-/// This function uses buffered I/O for improved reading performance. The parsing
-/// process will report progress for large files.
+/// This function uses buffered I/O for improved reading performance. Progress is
+/// reported on stdout only when [`LoadOptions::verbose`] is set; warnings about
+/// discarded or irregular data always go to stderr.
 pub fn load_file_with_options<P: AsRef<Path>>(
     file_path: P,
     options: LoadOptions,
 ) -> Result<RhsFile, Box<dyn std::error::Error>> {
-    // Start timing
+    let verbose = options.verbose;
     let tic = Instant::now();
 
     // Open file with buffered reader for better I/O performance
@@ -52,39 +53,44 @@ pub fn load_file_with_options<P: AsRef<Path>>(
     let file_size = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(65536, file); // 64KB buffer
 
-    // Read header
     let header = read_header(&mut reader)?;
+    if verbose {
+        println!(
+            "\nReading Intan Technologies RHS Data File, Version {}.{}\n",
+            header.version.major, header.version.minor
+        );
+        print_header_summary(&header);
+    }
 
-    // Calculate how much data is present
     let (data_present, num_blocks, num_samples, leftover_bytes) =
         calculate_data_size(&header, file_size, &mut reader, options, file_path.as_ref())?;
+    if verbose {
+        print_record_time_summary(num_samples, header.sample_rate, data_present);
+    }
 
-    // Read data if present
     let data = if data_present {
-        let data = read_all_data_blocks(&header, num_samples, num_blocks, &mut reader)?;
+        let data = read_all_data_blocks(&header, num_samples, num_blocks, &mut reader, verbose)?;
 
         // A discarded partial block is the one case where trailing bytes are expected
         check_end_of_file(file_size, leftover_bytes, &mut reader)?;
 
-        // Apply processing to the data
-        let data = process_data(&header, data)?;
-        Some(data)
+        Some(process_data(&header, data, verbose)?)
     } else {
         None
     };
 
-    // Report how long read took
-    println!(
-        "Done! Elapsed time: {:.1} seconds",
-        tic.elapsed().as_secs_f64()
-    );
+    if verbose {
+        println!(
+            "Done! Elapsed time: {:.1} seconds",
+            tic.elapsed().as_secs_f64()
+        );
+    }
 
-    // Return the complete RHS file
     Ok(RhsFile {
         header,
         data,
         data_present,
-        source_files: None,  // Add this line
+        source_files: None,
     })
 }
 
@@ -208,9 +214,6 @@ fn read_header<R: Read + Seek>(reader: &mut R) -> Result<RhsHeader, Box<dyn std:
     // Read signal summary
     read_signal_summary(reader, &mut header)?;
 
-    // Print header summary
-    print_header_summary(&header);
-
     Ok(header)
 }
 
@@ -230,11 +233,6 @@ fn read_version_number<R: Read>(reader: &mut R, header: &mut RhsHeader) -> Resul
 
     header.version.major = i16::from_le_bytes([version_bytes[0], version_bytes[1]]) as i32;
     header.version.minor = i16::from_le_bytes([version_bytes[2], version_bytes[3]]) as i32;
-
-    println!(
-        "\nReading Intan Technologies RHS Data File, Version {}.{}\n",
-        header.version.major, header.version.minor
-    );
 
     Ok(())
 }
@@ -283,7 +281,10 @@ fn read_freq_settings<R: Read>(reader: &mut R, header: &mut RhsHeader) -> Result
 }
 
 /// Helper function to read notch filter frequency
-fn read_notch_filter_frequency<R: Read>(reader: &mut R, header: &mut RhsHeader) -> Result<(), IntanError> {
+fn read_notch_filter_frequency<R: Read>(
+    reader: &mut R,
+    header: &mut RhsHeader,
+) -> Result<(), IntanError> {
     let notch_filter_mode = reader.read_i16::<LittleEndian>()? as i32;
 
     header.notch_filter_frequency = match notch_filter_mode {
@@ -323,7 +324,10 @@ fn read_notes<R: Read + Seek>(reader: &mut R, header: &mut RhsHeader) -> Result<
 }
 
 /// Helper function to read signal summary
-fn read_signal_summary<R: Read + Seek>(reader: &mut R, header: &mut RhsHeader) -> Result<(), IntanError> {
+fn read_signal_summary<R: Read + Seek>(
+    reader: &mut R,
+    header: &mut RhsHeader,
+) -> Result<(), IntanError> {
     let number_of_signal_groups = reader.read_i16::<LittleEndian>()?;
 
     for _ in 1..=number_of_signal_groups {
@@ -334,7 +338,10 @@ fn read_signal_summary<R: Read + Seek>(reader: &mut R, header: &mut RhsHeader) -
 }
 
 /// Helper function to add signal group information
-fn add_signal_group_information<R: Read + Seek>(header: &mut RhsHeader, reader: &mut R) -> Result<(), IntanError> {
+fn add_signal_group_information<R: Read + Seek>(
+    header: &mut RhsHeader,
+    reader: &mut R,
+) -> Result<(), IntanError> {
     let signal_group_name = read_qstring(reader)?;
     let signal_group_prefix = read_qstring(reader)?;
 
@@ -583,8 +590,8 @@ fn calculate_data_size<R: Read + Seek>(
             }));
         }
 
-        let dropped_samples = leftover_bytes * header.num_samples_per_data_block as u64
-            / bytes_per_block;
+        let dropped_samples =
+            leftover_bytes * header.num_samples_per_data_block as u64 / bytes_per_block;
         eprintln!(
             "Warning: {} ends mid-block. Discarding a trailing partial block of {} bytes \
              (~{} of {} samples, ~{:.3} seconds); keeping {} complete blocks. This usually \
@@ -608,8 +615,6 @@ fn calculate_data_size<R: Read + Seek>(
     if num_blocks >= 2 {
         verify_block_alignment(reader, bytes_per_block, header.num_samples_per_data_block)?;
     }
-
-    print_record_time_summary(num_samples, header.sample_rate, data_present);
 
     Ok((data_present, num_blocks, num_samples, leftover_bytes))
 }
@@ -756,8 +761,11 @@ fn read_all_data_blocks<R: Read + Seek>(
     num_samples: u64,
     num_blocks: u64,
     reader: &mut R,
+    verbose: bool,
 ) -> Result<RawData, Box<dyn std::error::Error>> {
-    println!("Reading data from file...");
+    if verbose {
+        println!("Reading data from file...");
+    }
 
     // Initialize memory for raw data
     let mut raw_data = RawData {
@@ -831,9 +839,8 @@ fn read_all_data_blocks<R: Read + Seek>(
         let index = i * SAMPLES_PER_DATA_BLOCK;
         read_one_data_block(&mut raw_data, header, index, reader)?;
 
-        // Print progress
         let progress = (i as f64 / num_blocks as f64) * 100.0;
-        if progress >= percent_done as f64 {
+        if verbose && progress >= percent_done as f64 {
             println!("{}% done...", percent_done);
             percent_done += print_step;
         }
@@ -844,7 +851,7 @@ fn read_all_data_blocks<R: Read + Seek>(
 
 /// Helper function to read one data block
 ///
-/// Reads a single block of data from the file, including timestamps, 
+/// Reads a single block of data from the file, including timestamps,
 /// analog signals, and digital signals.
 fn read_one_data_block<R: Read + Seek>(
     data: &mut RawData,
@@ -867,7 +874,7 @@ fn read_one_data_block<R: Read + Seek>(
 }
 
 /// Helper function to read timestamps
-/// 
+///
 /// Reads a block of timestamp values from the file into the timestamps array.
 fn read_timestamps<R: Read>(
     reader: &mut R,
@@ -899,7 +906,7 @@ fn read_timestamps<R: Read>(
 }
 
 /// Helper function to read analog signals
-/// 
+///
 /// Reads all analog signal types (amplifier, DC amplifier, stim, ADC, DAC) from a data block.
 fn read_analog_signals<R: Read>(
     reader: &mut R,
@@ -1033,7 +1040,12 @@ fn read_digital_signals<R: Read>(
     // Read digital output data
     let num_board_dig_out_channels = header.board_dig_out_channels.len();
     if num_board_dig_out_channels > 0 {
-        read_digital_signal_type(reader, &mut data.board_dig_out_raw, index, samples_per_block)?;
+        read_digital_signal_type(
+            reader,
+            &mut data.board_dig_out_raw,
+            index,
+            samples_per_block,
+        )?;
     }
 
     Ok(())
@@ -1106,8 +1118,11 @@ fn check_end_of_file<R: Read + Seek>(
 fn process_data(
     header: &RhsHeader,
     raw_data: RawData,
+    verbose: bool,
 ) -> Result<RhsData, Box<dyn std::error::Error>> {
-    println!("Processing data...");
+    if verbose {
+        println!("Processing data...");
+    }
 
     // Create RhsData struct to hold processed data
     let mut data = RhsData {
@@ -1124,15 +1139,14 @@ fn process_data(
         board_dig_out_data: None,
     };
 
-    // Scale timestamps
-    check_timestamps(&data.timestamps);
+    check_timestamps(&data.timestamps, verbose);
 
     // Process amplifier data
     if let Some(amp_data_raw) = raw_data.amplifier_data_raw {
         let mut amp_data = scale_amplifier_data(&amp_data_raw);
 
         // Apply notch filter if necessary
-        apply_notch_filter(header, &mut amp_data);
+        apply_notch_filter(header, &mut amp_data, verbose);
 
         data.amplifier_data = Some(amp_data);
     }
@@ -1185,9 +1199,8 @@ fn process_data(
     Ok(data)
 }
 
-// Helper function to scale timestamps
-fn check_timestamps(timestamps: &Array1<i32>) {
-    // Check for gaps in timestamps
+/// Warns on stderr if consecutive timestamps are not contiguous.
+fn check_timestamps(timestamps: &Array1<i32>, verbose: bool) {
     let num_gaps = timestamps
         .windows(2)
         .into_iter()
@@ -1195,9 +1208,11 @@ fn check_timestamps(timestamps: &Array1<i32>) {
         .count();
 
     if num_gaps == 0 {
-        println!("No missing timestamps in data.");
+        if verbose {
+            println!("No missing timestamps in data.");
+        }
     } else {
-        println!(
+        eprintln!(
             "Warning: {} gaps in timestamp data found. Time scale will not be uniform!",
             num_gaps
         );
@@ -1212,11 +1227,7 @@ fn scale_amplifier_data(data_raw: &Array2<i32>) -> Array2<f64> {
     // Convert from signed to unsigned representation, then scale to microvolts
     data_raw.mapv(|x| {
         // Data was read as signed int16 but represents unsigned uint16 values
-        let unsigned_val = if x < 0 { 
-            (x + 65536) as f64 
-        } else { 
-            x as f64 
-        };
+        let unsigned_val = if x < 0 { (x + 65536) as f64 } else { x as f64 };
         (unsigned_val - ADC_DAC_OFFSET) * AMPLIFIER_SCALE_FACTOR
     })
 }
@@ -1228,11 +1239,7 @@ fn scale_amplifier_data(data_raw: &Array2<i32>) -> Array2<f64> {
 fn scale_dc_amplifier_data(data_raw: &Array2<i32>) -> Array2<f64> {
     // Convert from signed to unsigned, then scale to millivolts and convert to volts
     data_raw.mapv(|x| {
-        let unsigned_val = if x < 0 { 
-            (x + 65536) as f64 
-        } else { 
-            x as f64 
-        };
+        let unsigned_val = if x < 0 { (x + 65536) as f64 } else { x as f64 };
         // Scale to millivolts then convert to volts
         ((unsigned_val - DC_AMPLIFIER_OFFSET) * DC_AMPLIFIER_SCALE_FACTOR) / 1000.0
     })
@@ -1245,11 +1252,7 @@ fn scale_dc_amplifier_data(data_raw: &Array2<i32>) -> Array2<f64> {
 fn scale_adc_data(data_raw: &Array2<i32>) -> Array2<f64> {
     // Convert from signed to unsigned representation, then scale to volts
     data_raw.mapv(|x| {
-        let unsigned_val = if x < 0 { 
-            (x + 65536) as f64 
-        } else { 
-            x as f64 
-        };
+        let unsigned_val = if x < 0 { (x + 65536) as f64 } else { x as f64 };
         (unsigned_val - ADC_DAC_OFFSET) * ADC_DAC_SCALE_FACTOR
     })
 }
@@ -1261,11 +1264,7 @@ fn scale_adc_data(data_raw: &Array2<i32>) -> Array2<f64> {
 fn scale_dac_data(data_raw: &Array2<i32>) -> Array2<f64> {
     // Convert from signed to unsigned representation, then scale to volts
     data_raw.mapv(|x| {
-        let unsigned_val = if x < 0 { 
-            (x + 65536) as f64 
-        } else { 
-            x as f64 
-        };
+        let unsigned_val = if x < 0 { (x + 65536) as f64 } else { x as f64 };
         (unsigned_val - ADC_DAC_OFFSET) * ADC_DAC_SCALE_FACTOR
     })
 }
@@ -1347,7 +1346,7 @@ fn extract_digital_data(
 }
 
 // Helper function to apply notch filter
-fn apply_notch_filter(header: &RhsHeader, data: &mut Array2<f64>) {
+fn apply_notch_filter(header: &RhsHeader, data: &mut Array2<f64>, verbose: bool) {
     // If data was not recorded with notch filter turned on, return without applying notch filter
     if header.notch_filter_frequency.is_none() {
         return;
@@ -1362,8 +1361,10 @@ fn apply_notch_filter(header: &RhsHeader, data: &mut Array2<f64>) {
     let notch_freq = header.notch_filter_frequency.unwrap() as f32;
 
     // Apply notch filter individually to each channel
-    println!("Applying notch filter...");
-    let print_step = 10;
+    if verbose {
+        println!("Applying notch filter...");
+    }
+    let print_step = PRINT_PROGRESS_STEP;
     let mut percent_done = print_step;
     let num_channels = data.shape()[0];
 
@@ -1380,9 +1381,8 @@ fn apply_notch_filter(header: &RhsHeader, data: &mut Array2<f64>) {
             slice[j] = value;
         }
 
-        // Print progress
         let progress = (i as f64 / num_channels as f64) * 100.0;
-        if progress >= percent_done as f64 {
+        if verbose && progress >= percent_done as f64 {
             println!("{}% done...", percent_done);
             percent_done += print_step;
         }
@@ -1424,21 +1424,25 @@ fn notch_filter(signal_in: &[f64], f_sample: f32, f_notch: f32, bandwidth: i32) 
     signal_out
 }
 
-
-// Add these functions to the end of reader.rs
-
 /// Loads and combines multiple RHS files into a single dataset
 pub fn load_and_combine_files_with_options(
     file_paths: &[std::path::PathBuf],
     options: LoadOptions,
 ) -> Result<RhsFile, Box<dyn std::error::Error>> {
-
     if file_paths.is_empty() {
         return Err(Box::new(IntanError::Other("No files to load".to_string())));
     }
 
+    let verbose = options.verbose;
+
     // Load the first file
-    println!("\nLoading file 1/{}: {}", file_paths.len(), file_paths[0].display());
+    if verbose {
+        println!(
+            "\nLoading file 1/{}: {}",
+            file_paths.len(),
+            file_paths[0].display()
+        );
+    }
     let mut combined_file = load_file_with_options(&file_paths[0], options)?;
 
     if file_paths.len() == 1 {
@@ -1450,31 +1454,42 @@ pub fn load_and_combine_files_with_options(
 
     // Load and combine remaining files
     for (i, file_path) in file_paths[1..].iter().enumerate() {
-        println!("\nLoading file {}/{}: {}", i + 2, file_paths.len(), file_path.display());
+        if verbose {
+            println!(
+                "\nLoading file {}/{}: {}",
+                i + 2,
+                file_paths.len(),
+                file_path.display()
+            );
+        }
         let next_file = load_file_with_options(file_path, options)?;
 
-        
         // Verify headers are compatible
         verify_header_compatibility(&combined_file.header, &next_file.header)?;
-        
+
         // Combine the data
         if combined_file.data_present && next_file.data_present {
             combine_data(&mut combined_file, next_file)?;
         }
-        
+
         // Add to source files list
         if let Some(ref mut sources) = combined_file.source_files {
             sources.push(file_path.to_string_lossy().to_string());
         }
     }
-    
-    println!("\nSuccessfully combined {} files", file_paths.len());
-    println!("Total duration: {:.2} seconds", combined_file.duration());
-    
+
+    if verbose {
+        println!("\nSuccessfully combined {} files", file_paths.len());
+        println!("Total duration: {:.2} seconds", combined_file.duration());
+    }
+
     Ok(combined_file)
 }
 /// Verifies that two headers are compatible for combining data
-fn verify_header_compatibility(header1: &RhsHeader, header2: &RhsHeader) -> Result<(), Box<dyn std::error::Error>> {
+fn verify_header_compatibility(
+    header1: &RhsHeader,
+    header2: &RhsHeader,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Check sample rate
     if (header1.sample_rate - header2.sample_rate).abs() > 0.01 {
         return Err(Box::new(IntanError::Other(format!(
@@ -1482,31 +1497,39 @@ fn verify_header_compatibility(header1: &RhsHeader, header2: &RhsHeader) -> Resu
             header1.sample_rate, header2.sample_rate
         ))));
     }
-    
+
     // Check number of channels
     if header1.amplifier_channels.len() != header2.amplifier_channels.len() {
         return Err(Box::new(IntanError::Other(format!(
             "Number of amplifier channels don't match: {} vs {}",
-            header1.amplifier_channels.len(), header2.amplifier_channels.len()
+            header1.amplifier_channels.len(),
+            header2.amplifier_channels.len()
         ))));
     }
-    
+
     if header1.board_adc_channels.len() != header2.board_adc_channels.len() {
         return Err(Box::new(IntanError::Other(format!(
             "Number of board ADC channels don't match: {} vs {}",
-            header1.board_adc_channels.len(), header2.board_adc_channels.len()
+            header1.board_adc_channels.len(),
+            header2.board_adc_channels.len()
         ))));
     }
-    
+
     if header1.board_dig_in_channels.len() != header2.board_dig_in_channels.len() {
         return Err(Box::new(IntanError::Other(format!(
             "Number of digital input channels don't match: {} vs {}",
-            header1.board_dig_in_channels.len(), header2.board_dig_in_channels.len()
+            header1.board_dig_in_channels.len(),
+            header2.board_dig_in_channels.len()
         ))));
     }
-    
+
     // Verify channel names match
-    for (i, (ch1, ch2)) in header1.amplifier_channels.iter().zip(&header2.amplifier_channels).enumerate() {
+    for (i, (ch1, ch2)) in header1
+        .amplifier_channels
+        .iter()
+        .zip(&header2.amplifier_channels)
+        .enumerate()
+    {
         if ch1.native_channel_name != ch2.native_channel_name {
             return Err(Box::new(IntanError::Other(format!(
                 "Amplifier channel {} names don't match: '{}' vs '{}'",
@@ -1514,80 +1537,99 @@ fn verify_header_compatibility(header1: &RhsHeader, header2: &RhsHeader) -> Resu
             ))));
         }
     }
-    
+
     Ok(())
 }
 
 /// Combines data from two RHS files
 fn combine_data(combined: &mut RhsFile, next: RhsFile) -> Result<(), Box<dyn std::error::Error>> {
-    use ndarray::{Axis, concatenate};
-    
+    use ndarray::{concatenate, Axis};
+
     if let (Some(combined_data), Some(next_data)) = (combined.data.as_mut(), next.data) {
- 
         // Concatenate timestamps without adjustment, already saved with correct number between files
-        combined_data.timestamps = concatenate![Axis(0), combined_data.timestamps.view(), next_data.timestamps.view()];
-        
+        combined_data.timestamps = concatenate![
+            Axis(0),
+            combined_data.timestamps.view(),
+            next_data.timestamps.view()
+        ];
+
         // Concatenate amplifier data
-        if let (Some(combined_amp), Some(next_amp)) = 
-            (&mut combined_data.amplifier_data, next_data.amplifier_data) {
+        if let (Some(combined_amp), Some(next_amp)) =
+            (&mut combined_data.amplifier_data, next_data.amplifier_data)
+        {
             *combined_amp = concatenate![Axis(1), combined_amp.view(), next_amp.view()];
         }
-        
+
         // Concatenate DC amplifier data
-        if let (Some(combined_dc), Some(next_dc)) = 
-            (&mut combined_data.dc_amplifier_data, next_data.dc_amplifier_data) {
+        if let (Some(combined_dc), Some(next_dc)) = (
+            &mut combined_data.dc_amplifier_data,
+            next_data.dc_amplifier_data,
+        ) {
             *combined_dc = concatenate![Axis(1), combined_dc.view(), next_dc.view()];
         }
-        
+
         // Concatenate stim data
-        if let (Some(combined_stim), Some(next_stim)) = 
-            (&mut combined_data.stim_data, next_data.stim_data) {
+        if let (Some(combined_stim), Some(next_stim)) =
+            (&mut combined_data.stim_data, next_data.stim_data)
+        {
             *combined_stim = concatenate![Axis(1), combined_stim.view(), next_stim.view()];
         }
-        
+
         // Concatenate compliance limit data
-        if let (Some(combined_comp), Some(next_comp)) = 
-            (&mut combined_data.compliance_limit_data, next_data.compliance_limit_data) {
+        if let (Some(combined_comp), Some(next_comp)) = (
+            &mut combined_data.compliance_limit_data,
+            next_data.compliance_limit_data,
+        ) {
             *combined_comp = concatenate![Axis(1), combined_comp.view(), next_comp.view()];
         }
-        
+
         // Concatenate charge recovery data
-        if let (Some(combined_charge), Some(next_charge)) = 
-            (&mut combined_data.charge_recovery_data, next_data.charge_recovery_data) {
+        if let (Some(combined_charge), Some(next_charge)) = (
+            &mut combined_data.charge_recovery_data,
+            next_data.charge_recovery_data,
+        ) {
             *combined_charge = concatenate![Axis(1), combined_charge.view(), next_charge.view()];
         }
-        
+
         // Concatenate amp settle data
-        if let (Some(combined_settle), Some(next_settle)) = 
-            (&mut combined_data.amp_settle_data, next_data.amp_settle_data) {
+        if let (Some(combined_settle), Some(next_settle)) = (
+            &mut combined_data.amp_settle_data,
+            next_data.amp_settle_data,
+        ) {
             *combined_settle = concatenate![Axis(1), combined_settle.view(), next_settle.view()];
         }
-        
+
         // Concatenate board ADC data
-        if let (Some(combined_adc), Some(next_adc)) = 
-            (&mut combined_data.board_adc_data, next_data.board_adc_data) {
+        if let (Some(combined_adc), Some(next_adc)) =
+            (&mut combined_data.board_adc_data, next_data.board_adc_data)
+        {
             *combined_adc = concatenate![Axis(1), combined_adc.view(), next_adc.view()];
         }
-        
+
         // Concatenate board DAC data
-        if let (Some(combined_dac), Some(next_dac)) = 
-            (&mut combined_data.board_dac_data, next_data.board_dac_data) {
+        if let (Some(combined_dac), Some(next_dac)) =
+            (&mut combined_data.board_dac_data, next_data.board_dac_data)
+        {
             *combined_dac = concatenate![Axis(1), combined_dac.view(), next_dac.view()];
         }
-        
+
         // Concatenate digital input data
-        if let (Some(combined_din), Some(next_din)) = 
-            (&mut combined_data.board_dig_in_data, next_data.board_dig_in_data) {
+        if let (Some(combined_din), Some(next_din)) = (
+            &mut combined_data.board_dig_in_data,
+            next_data.board_dig_in_data,
+        ) {
             *combined_din = concatenate![Axis(1), combined_din.view(), next_din.view()];
         }
-        
+
         // Concatenate digital output data
-        if let (Some(combined_dout), Some(next_dout)) = 
-            (&mut combined_data.board_dig_out_data, next_data.board_dig_out_data) {
+        if let (Some(combined_dout), Some(next_dout)) = (
+            &mut combined_data.board_dig_out_data,
+            next_data.board_dig_out_data,
+        ) {
             *combined_dout = concatenate![Axis(1), combined_dout.view(), next_dout.view()];
         }
     }
-    
+
     Ok(())
 }
 #[cfg(test)]
@@ -1682,13 +1724,20 @@ mod tests {
             &header,
             file_size,
             &mut reader,
-            LoadOptions { allow_truncated: false },
+            LoadOptions {
+                allow_truncated: false,
+                ..Default::default()
+            },
             Path::new("truncated.rhs"),
         )
         .unwrap_err();
 
         match err.downcast_ref::<IntanError>() {
-            Some(IntanError::FileSizeError { bytes_remaining, bytes_per_block, leftover_bytes }) => {
+            Some(IntanError::FileSizeError {
+                bytes_remaining,
+                bytes_per_block,
+                leftover_bytes,
+            }) => {
                 assert_eq!(*bytes_remaining, 2808 * 8960 + 6144);
                 assert_eq!(*bytes_per_block, 8960);
                 assert_eq!(*leftover_bytes, 6144);
