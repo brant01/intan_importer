@@ -19,6 +19,7 @@ const DC_AMPLIFIER_SCALE_FACTOR: f64 = 19.23; // mV per bit (note: positive, not
 const ADC_DAC_SCALE_FACTOR: f64 = 0.0003125; // V per bit (312.5 μV = 0.0003125 V)
 const DC_AMPLIFIER_OFFSET: f64 = 512.0;
 const ADC_DAC_OFFSET: f64 = 32768.0;
+const AMPS_PER_MICROAMP: f64 = 1.0e-6; // header stim_step_size is in amps
 
 /// Loads an RHS file and returns a strongly-typed struct representation.
 ///
@@ -1269,16 +1270,20 @@ fn scale_dac_data(data_raw: &Array2<i32>) -> Array2<f64> {
     })
 }
 
-// Helper function to extract stim data
+/// Splits raw stim words into current (μA) and the three per-sample status flags.
+///
+/// `stim_step_size` is stored in the header in amps, so the current is
+/// `amplitude * polarity * stim_step_size / 1e-6` μA, matching Intan's reference loader.
 fn extract_stim_data(
     stim_data_raw: &Array2<i32>,
     stim_step_size: f32,
-) -> (Array2<i32>, Array2<bool>, Array2<bool>, Array2<bool>) {
+) -> (Array2<f64>, Array2<bool>, Array2<bool>, Array2<bool>) {
     let shape = stim_data_raw.shape();
     let num_channels = shape[0];
     let num_samples = shape[1];
 
-    let mut stim_data = Array2::<i32>::zeros((num_channels, num_samples));
+    let step_size_ua = stim_step_size as f64 / AMPS_PER_MICROAMP;
+    let mut stim_data = Array2::<f64>::zeros((num_channels, num_samples));
     let mut compliance_limit_data = Array2::<bool>::from_elem((num_channels, num_samples), false);
     let mut charge_recovery_data = Array2::<bool>::from_elem((num_channels, num_samples), false);
     let mut amp_settle_data = Array2::<bool>::from_elem((num_channels, num_samples), false);
@@ -1303,7 +1308,7 @@ fn extract_stim_data(
             let curr_amp = value & 255;
 
             // Multiply current amplitude by the correct sign and scaling factor
-            stim_data[[i, j]] = ((curr_amp * stim_polarity) as f32 * stim_step_size) as i32;
+            stim_data[[i, j]] = (curr_amp * stim_polarity) as f64 * step_size_ua;
         }
     }
 
@@ -1740,5 +1745,33 @@ mod tests {
 
         assert!(check_end_of_file(1000, 100, &mut reader).is_ok());
         assert!(check_end_of_file(1000, 0, &mut reader).is_err());
+    }
+
+    #[test]
+    fn test_extract_stim_data_scales_amps_to_microamps() {
+        // Amplitude 50 steps, positive polarity; 10 µA step stored in amps
+        let raw = Array2::from_shape_vec((1, 1), vec![50]).unwrap();
+        let (stim, _, _, _) = extract_stim_data(&raw, 10.0e-6);
+        assert!((stim[[0, 0]] - 500.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_extract_stim_data_sub_microamp_step_keeps_fraction() {
+        // 3 steps of 0.5 µA must give 1.5 µA, not truncate to 1 or 0
+        let raw = Array2::from_shape_vec((1, 1), vec![3]).unwrap();
+        let (stim, _, _, _) = extract_stim_data(&raw, 0.5e-6);
+        assert!((stim[[0, 0]] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_extract_stim_data_decodes_polarity_and_flags() {
+        // compliance (bit 15) + amp settle (bit 13) + negative polarity (bit 8) + amplitude 7
+        let word = (1 << 15) | (1 << 13) | (1 << 8) | 7;
+        let raw = Array2::from_shape_vec((1, 1), vec![word]).unwrap();
+        let (stim, compliance, recovery, settle) = extract_stim_data(&raw, 1.0e-6);
+        assert!((stim[[0, 0]] + 7.0).abs() < 1e-6);
+        assert!(compliance[[0, 0]]);
+        assert!(!recovery[[0, 0]]);
+        assert!(settle[[0, 0]]);
     }
 }

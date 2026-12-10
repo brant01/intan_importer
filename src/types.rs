@@ -249,9 +249,9 @@ pub struct RhsData {
     /// DC amplifier data (V)
     /// - Shape: [num_channels, num_samples]
     pub dc_amplifier_data: Option<Array2<f64>>,
-    /// Stimulation current data (μA)
+    /// Stimulation current data (μA), signed by stimulation polarity
     /// - Shape: [num_channels, num_samples]
-    pub stim_data: Option<Array2<i32>>,
+    pub stim_data: Option<Array2<f64>>,
     /// Compliance limit status for each channel and sample
     /// - true: compliance limit was reached
     /// - false: compliance limit was not reached

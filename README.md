@@ -130,8 +130,8 @@ RhsFile {
         // Neural data (in microvolts)
         amplifier_data: Option<Array2<f64>>,
         
-        // Stimulation data (in microamps)
-        stim_data: Option<Array2<i32>>,
+        // Stimulation current (in microamps, signed by polarity)
+        stim_data: Option<Array2<f64>>,
         
         // Analog input data (in volts)
         board_adc_data: Option<Array2<f64>>,
@@ -192,7 +192,7 @@ fn analyze_stim_events(path: &str) -> Result<(), Box<dyn std::error::Error>> {
             
             let stim_events: Vec<_> = stim_channel.iter()
                 .enumerate()
-                .filter(|(_, &value)| value != 0)
+                .filter(|(_, &value)| value != 0.0)
                 .collect();
             
             println!("Found {} stimulation events", stim_events.len());
