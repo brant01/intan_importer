@@ -1010,9 +1010,10 @@ fn read_analog_signal_type<R: Read>(
     let mut t_slice = dest.slice_mut(s![.., start..end]);
 
     // Parse bytes into i16 values and store in the appropriate channel/sample position
+    // Within a block, each channel's samples are contiguous (not interleaved by sample)
     for ch in 0..num_channels {
         for s in 0..num_samples {
-            let idx = 2 * (s * num_channels + ch);
+            let idx = 2 * (ch * num_samples + s);
             let sample = i16::from_le_bytes([buffer[idx], buffer[idx + 1]]) as i32;
             t_slice[[ch, s]] = sample;
         }
@@ -1794,6 +1795,42 @@ mod tests {
 
         assert!(check_end_of_file(1000, 100, &mut reader).is_ok());
         assert!(check_end_of_file(1000, 0, &mut reader).is_err());
+    }
+
+    /// Intan stores each block channel by channel: all 128 samples of channel 0, then all
+    /// of channel 1, and so on. Every value here is unique, so any other ordering fails.
+    #[test]
+    fn test_read_analog_signal_type_multichannel_keeps_channels_separate() {
+        let (num_channels, num_blocks) = (3, 2);
+        let expected = |ch: usize, s: usize| (ch * 1000 + s) as i32;
+
+        let mut buf = Vec::new();
+        for block in 0..num_blocks {
+            for ch in 0..num_channels {
+                for s in 0..SAMPLES_PER_DATA_BLOCK {
+                    let value = expected(ch, block * SAMPLES_PER_DATA_BLOCK + s) as u16;
+                    buf.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+
+        let mut reader = Cursor::new(buf);
+        let mut dest = Array2::zeros((num_channels, num_blocks * SAMPLES_PER_DATA_BLOCK));
+        for block in 0..num_blocks {
+            read_analog_signal_type(
+                &mut reader,
+                &mut dest,
+                block * SAMPLES_PER_DATA_BLOCK,
+                SAMPLES_PER_DATA_BLOCK,
+                num_channels,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            dest,
+            Array2::from_shape_fn(dest.dim(), |(ch, s)| expected(ch, s))
+        );
     }
 
     #[test]
