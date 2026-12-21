@@ -3,6 +3,11 @@
 [![Crates.io](https://img.shields.io/crates/v/intan_importer.svg)](https://crates.io/crates/intan_importer)
 [![Documentation](https://docs.rs/intan_importer/badge.svg)](https://docs.rs/intan_importer)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/brant01/intan_importer/actions/workflows/ci.yml/badge.svg)](https://github.com/brant01/intan_importer/actions/workflows/ci.yml)
+
+> **Warning**: Versions before 0.4.1 scrambled multi-channel data. If you loaded recordings
+> with an earlier version, reload them and redo any analysis that used them. See
+> [Upgrading to 0.4.1](#upgrading-to-041).
 
 A high-performance Rust library for reading Intan Technologies RHS data files, commonly used in neuroscience research for recording neural signals. This library is designed to be fast, memory-efficient, and easy to use, making it ideal for processing large neurophysiology datasets.
 
@@ -117,6 +122,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Upgrading to 0.4.1
+
+**Reload all multi-channel data.** Earlier versions mixed up channels and sample times
+within each 128-sample block, so each output channel was a blend of several real ones.
+
+- **Affected:** amplifier, DC amplifier, stim, ADC and DAC data, whenever the recording
+  has more than one channel of that type.
+- **Not affected:** timestamps, digital inputs and outputs, and any type with only one
+  channel.
+
+Coming from 0.2.x, there are also these changes:
+
+- **`stim_data` is now `Array2<f64>` in microamps.** It used to be `Array2<i32>`, and
+  the values were wrong: the current was truncated to an integer, so normal stim step
+  sizes came out as 0. Reload any stim data.
+- **Loading no longer prints progress by default.** Set `verbose: true` in
+  `LoadOptions` and call `load_with_options` to get it back. Warnings still go to
+  stderr.
+- **Files that end partway through a data block now load.** The partial block is
+  discarded with a warning; see [Incomplete Recordings](#incomplete-recordings).
 
 ## Data Structure
 
